@@ -34,7 +34,9 @@ var ignoredInfPatterns = []string{
 	"conn ",
 	"session ",
 	"muxer ",
-	"is available and online",
+	"is available",
+	"is reading",
+	"created by",
 }
 
 type AgentLogPayload struct {

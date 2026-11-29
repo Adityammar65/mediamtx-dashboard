@@ -41,6 +41,15 @@ _PROTOCOL_READER_KEYS = (
 
 
 def _mask_path_config(config):
+    """Update RAM cache with path configuration from server."""
+    name = config.get('name')
+    if name:
+        paths = MediaMTXClient._ram_config.setdefault('paths', {})
+        # Simpan data tanpa 'name' karena di YAML name adalah key
+        path_data = {k: v for k, v in config.items() if k != 'name'}
+        if paths.get(name) != path_data:
+            paths[name] = path_data
+            MediaMTXClient._is_dirty = True
     return config
 
 
@@ -94,30 +103,49 @@ class MediaMTXClient:
             if MediaMTXClient._internalUsers.exists():
                 data = json.loads(MediaMTXClient._internalUsers.read_text())
                 users = data.get("users") if isinstance(data, dict) else None
-                MediaMTXClient._ram_internal_users = users if isinstance(users, dict) else {}
+                if isinstance(users, dict):
+                    # Filter 'any' saat load dari disk
+                    MediaMTXClient._ram_internal_users = {k: v for k, v in users.items() if k != "any"}
+                else:
+                    MediaMTXClient._ram_internal_users = {}
         except (OSError, json.JSONDecodeError) as exc:
             logger.warning(f"Gagal memuat internalUsers.json: {exc}")
 
-    async def merge_server_internal_users(self):
-        items = (await self.list_internal_users()).get("items", []) or []
-        users = dict(MediaMTXClient._ram_internal_users)
+    async def merge_server_internal_users(self, items=None):
+        if items is None:
+            # Jika dipanggil manual tanpa items, ambil dari server (list_internal_users akan memanggil ini lagi tapi dengan items)
+            await self.list_internal_users(sync_to_ram=True)
+            return
+
+        # items di sini sudah difilter dari 'any' oleh list_internal_users
+        new_ram_users = {}
+        current_ram = MediaMTXClient._ram_internal_users
+
         for item in items:
             username = item.get("user") or ""
-            if not username:
+            if not username or username == "any":
                 continue
-            saved = users.get(username, {})
+
+            # Ambil data lama dari RAM untuk mempertahankan password jika di server ter-redact
+            saved = current_ram.get(username, {})
             remote_pass = item.get("pass")
+
             merged = {**item, **saved}
-            if "pass" in saved:
+
+            if "pass" in saved and saved["pass"]:
                 merged["pass"] = saved["pass"]
             elif remote_pass in (None, "", "<redacted>"):
                 merged.pop("pass", None)
             else:
                 merged["pass"] = remote_pass
+
             merged["ips"] = saved.get("ips", item.get("ips") or [])
             merged["permissions"] = saved.get("permissions", item.get("permissions") or [])
-            users[username] = merged
-        await self._queue_save_to_json({"users": users})
+            new_ram_users[username] = merged
+
+        # Bandingkan apakah ada perubahan sebelum save
+        if new_ram_users != current_ram:
+            await self._queue_save_to_json({"users": new_ram_users})
 
     def _load_initial_cache(self):
         """Memuat konfigurasi awal dari file yml ke RAM saat pertama kali inisialisasi."""
@@ -205,7 +233,13 @@ class MediaMTXClient:
 
     async def _queue_save_to_json(self, data: dict):
         async with self._cache_lock:
-            MediaMTXClient._ram_internal_users = data.get("users", {})
+            users = data.get("users", {})
+            # Last-line defense: pastikan 'any' tidak masuk ke RAM/JSON
+            if isinstance(users, dict):
+                MediaMTXClient._ram_internal_users = {k: v for k, v in users.items() if k != "any"}
+            else:
+                MediaMTXClient._ram_internal_users = {}
+
             MediaMTXClient._is_internal_users_dirty = True
             task = MediaMTXClient._json_save_task
             if task and not task.done():
@@ -405,14 +439,31 @@ class MediaMTXClient:
         r = await self.client.get(f"{self.base_url}/config/global/get")
         r.raise_for_status()
         j = r.json()
+
+        # Update RAM config (kecuali paths) agar backup yml akurat
+        global_conf = {k: v for k, v in j.items() if k not in('paths','authInternalUsers')}
+        await self._queue_save_to_yaml(global_conf)
+
         return j
 
-    async def list_internal_users(self):
+    async def list_internal_users(self, sync_to_ram=True):
         r = await self.client.get(f"{self.base_url}/config/internal-users/list")
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+
+        # Abaikan user 'any'
+        items = data.get("items", []) or []
+        filtered_items = [item for item in items if item.get("user") != "any"]
+        data["items"] = filtered_items
+
+        if sync_to_ram:
+            await self.merge_server_internal_users(filtered_items)
+
+        return data
 
     async def create_internal_user(self, user: str, password: str, permissions: list[dict], ips: list[str] | None = None):
+        if user == "any":
+            raise HTTPException(400, "User 'any' cannot be managed via dashboard")
         ips = ips or []
         payload = {"user": user, "pass": password, "ips": ips, "permissions": permissions}
         MediaMTXClient._ram_internal_users[user] = {"pass": password, "ips": ips, "permissions": permissions}
@@ -436,6 +487,8 @@ class MediaMTXClient:
         return match.get("id") if match else None
 
     async def update_internal_user(self, username: str, user: str, password: str | None, permissions: list[dict], ips: list[str] | None = None):
+        if username == "any" or user == "any":
+            raise HTTPException(400, "User 'any' cannot be managed via dashboard")
         current_id = await self._resolve_user_id(username)
         if not current_id:
             logger.error(f"Internal user {username!r} not found during update")
@@ -471,6 +524,8 @@ class MediaMTXClient:
         return r.json()
 
     async def delete_internal_user(self, username: str):
+        if username == "any":
+            raise HTTPException(400, "User 'any' cannot be managed via dashboard")
         MediaMTXClient._ram_internal_users.pop(username, None)
         await self._queue_save_to_json({"users": MediaMTXClient._ram_internal_users})
         current_id = await self._resolve_user_id(username)
@@ -558,7 +613,27 @@ class MediaMTXClient:
             items.extend(page_items)
             page += 1
 
-        return {"items": [_mask_path_config(item) for item in items]}
+        # Sync ke RAM untuk backup yml
+        result_items = [_mask_path_config(item) for item in items]
+
+        # Hapus path di RAM yang sudah tidak ada di server
+        fetched_names = {item.get('name') for item in items if item.get('name')}
+        should_trigger_save = False
+        async with self._cache_lock:
+            ram_paths = MediaMTXClient._ram_config.get('paths', {})
+            if isinstance(ram_paths, dict):
+                to_delete = [name for name in ram_paths if name not in fetched_names]
+                for name in to_delete:
+                    ram_paths.pop(name)
+                    MediaMTXClient._is_dirty = True
+
+            if MediaMTXClient._is_dirty:
+                should_trigger_save = True
+
+        if should_trigger_save:
+            await self._queue_save_to_yaml({})
+
+        return {"items": result_items}
 
     async def create_path(self, name, source, source_on_demand, **kwargs):
         data = {}
@@ -604,7 +679,11 @@ class MediaMTXClient:
         if r.status_code == 404:
             raise HTTPException(404, "Path not found")
         r.raise_for_status()
-        return _mask_path_config(r.json())
+        j = r.json()
+        res = _mask_path_config(j)
+        if MediaMTXClient._is_dirty:
+            await self._queue_save_to_yaml({})
+        return res
 
     async def update_path(self, name, payload):
 

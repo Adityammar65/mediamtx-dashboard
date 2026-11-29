@@ -1,5 +1,7 @@
 FROM python:3.12-alpine
 
+RUN apk add curl
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
