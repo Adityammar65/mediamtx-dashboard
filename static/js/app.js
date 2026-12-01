@@ -652,6 +652,7 @@ async function initInternalUsers() {
         if (!item) return;
         try {
             if (button.dataset.action === 'delete') {
+                if (!confirm(`Delete internal user "${item.user}"?`)) return;
                 await fetchAPI(`/internal-users/${encodeURIComponent(item.user)}`, { method: 'DELETE' });
                 await initInternalUsers();
                 return;
