@@ -8,6 +8,8 @@ let currentRoute = '';
 let sidebarCollapsed = false;
 let pathHlsPlayer = null;
 let authRedirecting = false;
+let pathOnline = true;
+let dataList = {online:[], offline:[]};
 
 // --- Utility Functions ---
 
@@ -715,6 +717,42 @@ function bindPageEvents(page) {
                 window.location.hash = `#path-detail/${encodeURIComponent(name)}`;
             }
         });
+
+        const labelStream = document.getElementById('label-stream');
+        const onlineCard = document.getElementById('online-card');
+        const offlineCard = document.getElementById('offline-card');
+
+        const ACTIVE_CLASSES = [
+            'bg-white', 'rounded-lg', 'border', 'border-2', 'border-gray-600', 'bg-gray-50/20', 'p-6'
+        ];
+
+        const INACTIVE_CLASSES = [
+            'bg-white', 'rounded-lg', 'border',
+          'border-gray-200', 'p-6'
+        ];
+
+        function toggleCardState(card, isActive) {
+          if (!card) return;
+
+          card.classList.remove(...(isActive ? INACTIVE_CLASSES : ACTIVE_CLASSES));
+          card.classList.add(...(isActive ? ACTIVE_CLASSES : INACTIVE_CLASSES));
+        }
+
+        function selectStreamMode(isOnline) {
+          pathOnline = isOnline;
+
+          if (labelStream) {
+            labelStream.textContent = isOnline ? 'Online Streams' : 'Offline Streams';
+          }
+          toggleCardState(onlineCard, isOnline);
+          toggleCardState(offlineCard, !isOnline);
+          renderPaths(dataList);
+        }
+        onlineCard?.addEventListener('click', () => selectStreamMode(true));
+        offlineCard?.addEventListener('click', () => selectStreamMode(false));
+
+        selectStreamMode(Boolean(pathOnline));
+
     }
     if (page === 'streams') {
         document.getElementById('streams-table-body')?.addEventListener('click', event => {
@@ -752,12 +790,7 @@ function bindPageEvents(page) {
         });
         document.getElementById('path-detail-video')?.addEventListener('error', event => {
             if (!event.currentTarget.currentSrc) return;
-            const webRtc = pathDetailState?.outputUrls.find(output => output.label === 'WebRTC');
-            if (webRtc) {
-                openPathWebRtcPreview(webRtc);
-            } else {
                 setPathPreviewMessage('The HLS stream could not be loaded. Check stream readiness and network access.');
-            }
         });
     }
     if (page === 'config-global') {
@@ -907,15 +940,16 @@ function formatUptimeFromStart(started) {
 async function loadDashboard() {
     let anySuccess = false;
 
-
     fetchSystemMetrics();
-
 
     try {
         const summary = await fetchAPI('/streams/summary');
         if (summary.success) {
             renderSummary(summary.data);
-            renderPaths(summary.data.online_lists);
+            dataList.online = summary.data.online_lists;
+            dataList.offline = summary.data.offline_lists;
+
+            renderPaths(dataList);
             anySuccess = true;
         } else {
             renderSummaryError();
@@ -1012,8 +1046,12 @@ function renderServerStatus(health) {
     document.getElementById('server-uptime').textContent = formatUptimeFromStart(health.started);
 }
 
-function renderPaths(paths) {
+function renderPaths(lists) {
     const tbody = document.getElementById('paths-table-body');
+    let paths = pathOnline ? lists.online : lists.offline;
+    const headTabelAkhir = document.getElementById("last-head-table");
+
+    headTabelAkhir.textContent = pathOnline ? "Action" : "confName"
 
     if (paths.length === 0) {
         tbody.innerHTML = '<tr><td colspan="5" class="px-6 py-12 text-center text-gray-500">No paths found</td></tr>';
@@ -1026,11 +1064,11 @@ function renderPaths(paths) {
         <tr class="hover:bg-gray-50">
             <td class="px-6 py-4 font-mono text-sm">${escapeHtml(p.name)}</td>
             <td class="px-6 py-4 text-sm text-gray-600">${escapeHtml(trackInfo)}</td>
-            <td class="px-6 py-4 text-sm text-gray-600">${escapeHtml(p.source.type)}</td>
+            <td class="px-6 py-4 text-sm text-gray-600">${escapeHtml(p.source?.type)}</td>
             <td class="px-6 py-4 text-sm font-mono">${formatBytes(p.bytesReceived)}</td>
             <td class="px-6 py-4 text-sm font-mono">${formatBytes(p.bytesSent)}</td>
-            <td class="px-6 py-4 text-sm">
-                <button class="btn-icon btn-primary" data-path-action="detail" data-path-name="${escapeHtml(p.name)}">Detail</button>
+            <td class="px-6 py-4 text-sm text-gray-700">
+                ${pathOnline ? `<button class="btn-icon btn-primary" data-path-action="detail" data-path-name="${escapeHtml(p.name)}">Detail</button>` : `${escapeHtml(p.confName || '-')}`}
             </td>
         </tr>
     `}).join('');
@@ -1230,7 +1268,7 @@ async function loadPathDetail(pathName) {
     if (!runtimeAvailable && !configAvailable) {
         contentEl.classList.add('hidden');
         errorEl.textContent = runtimeResult.status === 'rejected'
-            ? `Unable to load runtime path: ${runtimeResult.reason.message}`
+            ? `Unable to load runtime path. It can be the path's is not exists: ${runtimeResult.reason.message}`
             : configResult.status === 'rejected'
                 ? `Unable to load path configuration: ${configResult.reason.message}`
                 : runtimeResult.value.message || 'MediaMTX did not return this path.';
@@ -1705,7 +1743,6 @@ function copyAllPathOutputUrls() {
 
 function setPathPreviewMessage(message) {
     const video = document.getElementById('path-detail-video');
-    const webRtcFrame = document.getElementById('path-detail-webrtc');
     if (pathHlsPlayer) {
         pathHlsPlayer.destroy();
         pathHlsPlayer = null;
@@ -1714,39 +1751,16 @@ function setPathPreviewMessage(message) {
     video.removeAttribute('src');
     video.load();
     video.classList.add('hidden');
-    webRtcFrame.src = 'about:blank';
-    webRtcFrame.classList.add('hidden');
     document.getElementById('path-detail-preview-empty').classList.remove('hidden');
     document.getElementById('path-detail-preview-status').textContent = message;
-    document.getElementById('path-detail-live').classList.add('hidden');
-}
-
-function openPathWebRtcPreview(output) {
-    const video = document.getElementById('path-detail-video');
-    const webRtcFrame = document.getElementById('path-detail-webrtc');
-    if (pathHlsPlayer) {
-        pathHlsPlayer.destroy();
-        pathHlsPlayer = null;
-    }
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
-    video.classList.add('hidden');
-    document.getElementById('path-detail-preview-empty').classList.add('hidden');
-    webRtcFrame.src = output.url;
-    webRtcFrame.classList.remove('hidden');
-    document.getElementById('path-detail-preview-status').textContent =
-        'Opening the MediaMTX WebRTC player. Playback status is shown by the embedded player.';
     document.getElementById('path-detail-live').classList.add('hidden');
 }
 
 async function testPathPreview() {
     document.getElementById('path-detail-preview').scrollIntoView({ behavior: 'smooth', block: 'center' });
     const hls = pathDetailState?.outputUrls.find(output => output.label === 'HLS');
-    const webRtc = pathDetailState?.outputUrls.find(output => output.label === 'WebRTC');
 
     const video = document.getElementById('path-detail-video');
-    const webRtcFrame = document.getElementById('path-detail-webrtc');
     if (pathHlsPlayer) {
         pathHlsPlayer.destroy();
         pathHlsPlayer = null;
@@ -1755,24 +1769,20 @@ async function testPathPreview() {
     video.removeAttribute('src');
     video.load();
     video.classList.add('hidden');
-    webRtcFrame.src = 'about:blank';
-    webRtcFrame.classList.add('hidden');
     document.getElementById('path-detail-live').classList.add('hidden');
+
     const nativeHls = Boolean(video.canPlayType('application/vnd.apple.mpegurl'));
     const hlsJsAvailable = Boolean(window.Hls && window.Hls.isSupported());
 
     if (!hls || (!nativeHls && !hlsJsAvailable)) {
-        if (webRtc) {
-            openPathWebRtcPreview(webRtc);
-            return;
-        }
         setPathPreviewMessage(hls
             ? 'This browser has no supported HLS player. RTSP/RTMP cannot be played directly in a browser video element.'
-            : 'Preview unavailable: HLS and WebRTC are not enabled or their listener addresses are not configured.');
+            : 'Preview unavailable: HLS is not enabled or its listener address is not configured.');
         return;
     }
 
-    document.getElementById('path-detail-preview-status').textContent = 'Loading HLS stream...';
+    const statusEl = document.getElementById('path-detail-preview-status');
+    statusEl.textContent = 'Warming up & waiting for HLS stream...';
     document.getElementById('path-detail-preview-empty').classList.add('hidden');
 
     if (pathDetailState && pathDetailState.name) {
@@ -1785,7 +1795,9 @@ async function testPathPreview() {
         }
     }
 
+    statusEl.textContent = 'Loading HLS stream...';
     video.classList.remove('hidden');
+
     if (nativeHls) {
         video.src = hls.url;
         video.load();
@@ -1797,24 +1809,45 @@ async function testPathPreview() {
         return;
     }
 
+    let networkRetries = 0;
+    let mediaRetries = 0;
+    const maxRetries = 3;
+
     pathHlsPlayer = new window.Hls();
     pathHlsPlayer.loadSource(hls.url);
     pathHlsPlayer.attachMedia(video);
+
     pathHlsPlayer.on(window.Hls.Events.MANIFEST_PARSED, async () => {
+        statusEl.textContent = '';
         try {
             await video.play();
         } catch (error) {
             setPathPreviewMessage(`Unable to start playback: ${error.message}`);
         }
     });
+
     pathHlsPlayer.on(window.Hls.Events.ERROR, (_event, data) => {
-        if (data.fatal) {
-            if (webRtc) {
-                openPathWebRtcPreview(webRtc);
-            } else {
-                setPathPreviewMessage('The HLS player could not load this stream. Check stream readiness and network access.');
-            }
+        if (!data.fatal) {
+            return;
         }
+
+        if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && networkRetries < maxRetries) {
+            networkRetries += 1;
+            setTimeout(() => {
+                if (pathHlsPlayer) {
+                    pathHlsPlayer.startLoad();                    
+                }
+            }, 600);
+            return;
+        }
+
+        if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < maxRetries) {
+            mediaRetries += 1;
+            pathHlsPlayer.recoverMediaError();
+            return;
+        }
+
+        setPathPreviewMessage('The HLS player could not load this stream. Check stream readiness and network access.');
     });
 }
 
@@ -2610,6 +2643,11 @@ form?.addEventListener('submit', async (e) => {
     const fallback = fd.get('fallback');
     if (fallback) payload.fallback = fallback;
 
+    const submitBtn = document.getElementById('path-submit-btn');
+    submitBtn.disabled = true;
+    const originalText = submitBtn.textContent;
+    submitBtn.textContent = 'Processing...';
+
     try {
         const isEditing = editingPathName || editingConfigPathName;
         const editingName = editingPathName || editingConfigPathName;
@@ -2655,6 +2693,9 @@ form?.addEventListener('submit', async (e) => {
         showError(e.message);
         const isEditing = editingPathName || editingConfigPathName;
         alert(`Failed to ${isEditing ? 'update' : 'add'} path: ${e.message}`);
+    } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = originalText;
     }
 });
 
@@ -3846,7 +3887,10 @@ function renderLogs(logs) {
     const searchTerm = document.getElementById('logs-search')?.value.toLowerCase() || '';
     const levelFilter = document.getElementById('logs-level-filter')?.value || '';
 
-    const filtered = logs.filter(log => {
+    // Balik urutan agar yang terbaru di atas
+    const reversedLogs = [...logs].reverse();
+
+    const filtered = reversedLogs.filter(log => {
         const message = (log.message || '').toLowerCase();
         const level = (log.level || '').toUpperCase();
         const matchesSearch = !searchTerm || message.includes(searchTerm);
@@ -3872,16 +3916,16 @@ function renderLogs(logs) {
     tbody.innerHTML = pageLogs.map(log => {
         const level = (log.level || '').toUpperCase();
         let levelClass = 'text-gray-600';
-        if (level === 'ERR') levelClass = 'text-red-600';
-        else if (level === 'WAR') levelClass = 'text-yellow-600';
-        else if (level === 'INF') levelClass = 'text-blue-600';
+        if (level === 'ERR' || level === 'ERROR') levelClass = 'text-red-600';
+        else if (level === 'WAR' || level === 'WARNING' || level === 'WARN') levelClass = 'text-yellow-600';
+        else if (level === 'INF' || level === 'INFO') levelClass = 'text-blue-600';
         else if (level === 'DEBUG') levelClass = 'text-gray-500';
 
         return `
             <tr class="hover:bg-gray-50">
-                <td class="px-6 py-3 text-gray-500 whitespace-nowrap">${escapeHtml(log.timestamp || '-')}</td>
-                <td class="px-6 py-3"><span class="font-medium ${levelClass}">${escapeHtml(level)}</span></td>
-                <td class="px-6 py-3 text-gray-900 max-w-2xl truncate block">${escapeHtml(log.message || '-')}</td>
+                <td class="px-6 py-2 text-gray-500 whitespace-nowrap text-xs font-mono">${escapeHtml(log.timestamp || '-')}</td>
+                <td class="px-6 py-2"><span class="font-medium ${levelClass} text-xs uppercase">${escapeHtml(level)}</span></td>
+                <td class="px-6 py-2 text-gray-900 font-mono text-xs whitespace-pre-wrap">${escapeHtml(log.message || '-')}</td>
             </tr>
         `;
     }).join('');

@@ -1,41 +1,17 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException, Query, Body, Response, Request
+from fastapi import FastAPI, Depends, HTTPException, Query, Body, Response, Request, status
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 import re
+import ipaddress
 import asyncio
 from datetime import datetime, timedelta
 import jwt
 import httpx
 import secrets
 import json
-import logging
-from collections import deque
 from urllib.parse import urlencode
-
-
-class DashboardLogHandler(logging.Handler):
-    def __init__(self, max_entries=5000):
-        super().__init__()
-        self.records = deque(maxlen=max_entries)
-
-    def emit(self, record):
-        self.records.append({
-            "timestamp": self.formatter.formatTime(record),
-            "level": record.levelname,
-            "message": record.getMessage()
-        })
-
-
-dashboard_log_handler = DashboardLogHandler()
-dashboard_log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-dashboard_log_handler.setLevel(logging.INFO)
-
-# Attach to loggers that produce dashboard logs
-for name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
-    logging.getLogger(name).addHandler(dashboard_log_handler)
-    logging.getLogger(name).setLevel(logging.INFO)
 
 from config import settings
 from deps import get_mediamtx_client
@@ -43,6 +19,8 @@ from mediamtx_client import MediaMTXClient
 from responses import StandardResponse
 from schemas import PathCreateRequest, PathPatchRequest
 from system_monitor import get_system_monitor
+
+from logger import dashboard_log_handler, agent_logger, AgentLogPayload
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -70,6 +48,30 @@ app.add_middleware(
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
+def require_local_ip(request: Request):
+    client_host = request.client.host if request.client else None
+    if not client_host:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Client IP could not be determined",
+        )
+
+    try:
+        ip_obj = ipaddress.ip_address(client_host)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+            ip_obj = ip_obj.ipv4_mapped
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid client IP address",
+        )
+
+    if not any(ip_obj in net for net in settings.ALLOWED_LOCAL_IPS):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access restricted to allowed local IP addresses",
+        )
+
 def create_access_token(data: dict):
     """Create a JWT access token."""
     expire = datetime.utcnow() + timedelta(minutes=settings.JWT_EXPIRE_MINUTES)
@@ -91,7 +93,9 @@ def decode_access_token(token: str) -> dict:
 
 def is_api_path(path: str) -> bool:
     """Check if path is an API path that requires authentication."""
-    return path.startswith("/api/") and not path.startswith("/api/login")
+    exempt = ["/api/login", "/api/logs/agent-events"]
+    return path.startswith("/api/") and path not in exempt
+
 
 def clean_journalctl_log(raw: str):
     parsed_logs = []
@@ -509,6 +513,36 @@ async def rtmp_sessions(client: MediaMTXClient = Depends(get_mediamtx_client)):
     return StandardResponse.success(data, "RTMP sessions listed")
 
 
+@app.get("/api/streaming/{name:path}")
+async def streaming_preview(name: str, request: Request):
+    from mediamtx_client import logger
+
+    query_str = str(request.url.query)
+    full_path = f"{name}?{query_str}" if query_str else name
+
+    try:
+        client = MediaMTXClient.get_instance()
+        content, media_type, status_code = await client.proxy_hls(full_path)
+        if status_code != 200:
+            raise HTTPException(
+                status_code=status_code,
+                detail=f"Failed to fetch stream (status {status_code})",
+            )
+
+        return Response(
+            content=content,
+            media_type=media_type,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(f"Unhandled error pada streaming_preview untuk '{full_path}'")
+        raise HTTPException(
+            status_code=500,
+            detail=repr(exc) or "Internal stream proxy error",
+        )
+
+
 @app.get("/api/metrics")
 async def get_metrics(client: MediaMTXClient = Depends(get_mediamtx_client)):
     data = await client.get_metrics()
@@ -524,9 +558,26 @@ async def get_system_metrics():
 
 # --- LOGS ROUTES ---
 
+@app.post("/api/logs/agent-events", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_local_ip)])
+async def receive_agent_log(payload: AgentLogPayload):
+    ts = f" [{payload.timestamp}]" if payload.timestamp else ""
+    src = payload.source or "mediamtx"
+    lvl = (payload.level or "INF").upper()
+
+    formatted_msg = f"[{src}]{ts} {payload.message}"
+
+    if lvl in ("ERR", "ERROR"):
+        agent_logger.error(formatted_msg)
+    elif lvl in ("WRN", "WAR", "WARN", "WARNING"):
+        agent_logger.warning(formatted_msg)
+    else:
+        agent_logger.info(formatted_msg)
+
+    return {"status": "ok"}
+
 @app.get("/api/logs")
 async def read_logs(
-    source: str = Query("mediamtx", regex="^(mediamtx|dashboard)$"),
+    source: str = Query("mediamtx", pattern="^(mediamtx|dashboard)$"),
     lines: int = Query(10, ge=1, le=5000),
     date: str = Query(None),
     level: list[str] = Query(default=[]),
@@ -556,9 +607,11 @@ async def read_logs(
         async with httpx.AsyncClient() as client:
             response = await client.get(target_url, timeout=10.0)
             if response.status_code != 200:
+                data = response.json()
+
                 return JSONResponse(
                     status_code=response.status_code,
-                    content={"success": False, "message": "Gagal mengambil log dari Agent"}
+                    content={"success": False, "message": f"Gagal mengambil log dari Agent {data.get("logs", "")}"}
                 )
             data = response.json()
             agent_data = data.get("logs", "")
